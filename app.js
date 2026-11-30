@@ -149,6 +149,25 @@ function mergeCloudRecords(remote, local) {
   });
   return Array.from(records.values());
 }
+function planHasLocalProgress(plan) {
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) return false;
+  if (String(plan.startDate || "").trim()) return true;
+  if (String(plan.hours || "").trim()) return true;
+  if (plan.targets && typeof plan.targets === "object" && !Array.isArray(plan.targets)) {
+    if (Object.keys(plan.targets).some(key => String(plan.targets[key] || "").trim())) return true;
+  }
+  if (plan.items && typeof plan.items === "object" && !Array.isArray(plan.items)) {
+    return Object.keys(plan.items).some(key => {
+      const item = plan.items[key];
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      if (String(item.notes || "").trim()) return true;
+      if (String(item.assignee || "").trim()) return true;
+      const status = String(item.status || "").trim();
+      return status && status !== "not-started";
+    });
+  }
+  return false;
+}
 async function hydrateCloud() {
   if (!cloudSession || cloudHydrating) return;
   cloudHydrating = true;
@@ -166,7 +185,7 @@ async function hydrateCloud() {
         customers: mergeCloudRecords(result.data.customers, local.customers),
         notes: mergeCloudRecords(result.data.notes, local.notes),
         activity: mergeCloudRecords(result.data.activity, local.activity),
-        plan: Object.keys(local.plan || {}).some(key => local.plan[key]) ? local.plan : (result.data.plan || local.plan)
+        plan: planHasLocalProgress(local.plan) ? local.plan : (result.data.plan || local.plan)
       });
       persist(true);
       render();
