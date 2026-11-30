@@ -111,6 +111,8 @@ let authClient = null;
 let cloudSession = null;
 let cloudSyncTimer = 0;
 let cloudSyncBusy = false;
+let cloudSyncPending = false;
+let cloudDirty = false;
 let cloudHydrating = false;
 function cloudStatus(text) {
   const el = document.getElementById("cloud-status");
@@ -122,8 +124,15 @@ function scheduleCloudSync() {
   cloudSyncTimer = setTimeout(syncCloud, 700);
 }
 async function syncCloud() {
-  if (!cloudSession || cloudSyncBusy) return;
+  if (!cloudSession) return;
+  // A second edit/delete while a PUT is in flight used to return here and never
+  // reschedule, so the account copy could stay on the older snapshot forever.
+  if (cloudSyncBusy) {
+    cloudSyncPending = true;
+    return;
+  }
   cloudSyncBusy = true;
+  cloudSyncPending = false;
   cloudStatus("Saving shared records…");
   try {
     const response = await fetch("/api/data", {
@@ -133,11 +142,13 @@ async function syncCloud() {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Sync failed");
+    cloudDirty = false;
     cloudStatus("Shared and up to date");
   } catch (error) {
     cloudStatus(error.message || "Shared sync unavailable");
   } finally {
     cloudSyncBusy = false;
+    if (cloudSyncPending) scheduleCloudSync();
   }
 }
 function mergeCloudRecords(remote, local) {
@@ -154,6 +165,14 @@ async function hydrateCloud() {
   cloudHydrating = true;
   cloudStatus("Loading shared records…");
   try {
+    // mergeCloudRecords unions by id, so a remote row that still exists resurrects a
+    // lead/customer this browser just deleted. Push unsynced local state first.
+    if (cloudDirty || cloudSyncTimer) {
+      clearTimeout(cloudSyncTimer);
+      cloudSyncTimer = 0;
+      await syncCloud();
+      if (cloudDirty) return;
+    }
     const response = await fetch("/api/data", { headers: { Authorization: "Bearer " + cloudSession.access_token } });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not load shared data");
@@ -180,6 +199,7 @@ async function hydrateCloud() {
     cloudStatus(error.message || "Shared sync unavailable");
   } finally {
     cloudHydrating = false;
+    if (cloudSyncPending || cloudDirty) scheduleCloudSync();
   }
 }
 function setupCloudSync() {
@@ -209,6 +229,7 @@ function setupCloudSync() {
 function persist(silent) {
   try {
     localStorage.setItem(KEY, JSON.stringify(data));
+    cloudDirty = true;
     scheduleCloudSync();
     return true;
   } catch (e) {
