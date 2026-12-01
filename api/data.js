@@ -12,6 +12,18 @@ function bearer(req) {
   const value = req.headers.authorization || "";
   return value.startsWith("Bearer ") ? value.slice(7) : "";
 }
+/** Third-party OAuth / MCP access tokens carry client_id. First-party browser sessions do not. */
+export function oauthClientId(token) {
+  try {
+    const part = String(token || "").split(".")[1];
+    if (!part) return "";
+    const padded = part.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((part.length + 3) % 4);
+    const payload = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
+    return typeof payload.client_id === "string" ? payload.client_id.trim() : "";
+  } catch {
+    return "";
+  }
+}
 async function supabase(path, token, options = {}) {
   return fetch(SUPABASE_URL + path, {
     ...options,
@@ -41,6 +53,12 @@ export default async function handler(req, res) {
       if (!result.ok) return json(res, result.status, { error: "Could not read shared Command Centre data." });
       const rows = await result.json();
       return json(res, 200, { data: rows[0]?.data || null });
+    }
+
+    // Consent advertises read-only MCP access. OAuth tokens are still full user JWTs, so block
+    // writes whenever the token was issued to a third-party client.
+    if (oauthClientId(token)) {
+      return json(res, 403, { error: "AI agent access is read-only. Sign in on the Command Centre to save changes." });
     }
 
     let body = req.body;
