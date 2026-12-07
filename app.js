@@ -1,4 +1,5 @@
 const KEY = "cadexus-os-v2";
+const OWNER_KEY = "cadexus-os-v2-owner";
 const THEME_KEY = "cadexus-os-v2-theme";
 const VIEW_KEY = "cadexus-os-v2-pipeline-view";
 const SAMPLES_KEY = "cadexus-os-v2-samples-dismissed";
@@ -121,6 +122,29 @@ function scheduleCloudSync() {
   clearTimeout(cloudSyncTimer);
   cloudSyncTimer = setTimeout(syncCloud, 700);
 }
+function emptyWorkspace() {
+  return migrate({ leads: [], customers: [], notes: [], activity: [], plan: { startDate: "", items: {}, targets: {}, hours: "" } });
+}
+function readLocalOwner() {
+  try { return localStorage.getItem(OWNER_KEY) || ""; } catch (e) { return ""; }
+}
+function writeLocalOwner(userId) {
+  try {
+    if (userId) localStorage.setItem(OWNER_KEY, userId);
+    else localStorage.removeItem(OWNER_KEY);
+  } catch (e) {}
+}
+function clearLocalWorkspace() {
+  clearTimeout(cloudSyncTimer);
+  cloudSyncBusy = false;
+  data = emptyWorkspace();
+  try { localStorage.removeItem(KEY); } catch (e) {}
+  writeLocalOwner("");
+}
+function localHasOwnedRecords(workspace) {
+  const lists = [workspace && workspace.leads, workspace && workspace.customers, workspace && workspace.notes, workspace && workspace.activity];
+  return lists.some(list => Array.isArray(list) && list.some(item => item && item.sample !== true));
+}
 async function syncCloud() {
   if (!cloudSession || cloudSyncBusy) return;
   cloudSyncBusy = true;
@@ -133,6 +157,7 @@ async function syncCloud() {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Sync failed");
+    writeLocalOwner(cloudSession.user.id);
     cloudStatus("Shared and up to date");
   } catch (error) {
     cloudStatus(error.message || "Shared sync unavailable");
@@ -154,11 +179,16 @@ async function hydrateCloud() {
   cloudHydrating = true;
   cloudStatus("Loading shared records…");
   try {
+    const userId = cloudSession.user && cloudSession.user.id;
     const response = await fetch("/api/data", { headers: { Authorization: "Bearer " + cloudSession.access_token } });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not load shared data");
+    const owner = readLocalOwner();
+    // Only merge browser state that already belongs to this account. Unsigned local
+    // data may claim an empty cloud row once, but must not union into someone else's.
+    const local = owner === userId ? data : emptyWorkspace();
+    const mayClaimEmptyCloud = !owner && localHasOwnedRecords(data);
     if (result.data) {
-      const local = data;
       data = migrate({
         ...result.data,
         ...local,
@@ -168,13 +198,31 @@ async function hydrateCloud() {
         activity: mergeCloudRecords(result.data.activity, local.activity),
         plan: Object.keys(local.plan || {}).some(key => local.plan[key]) ? local.plan : (result.data.plan || local.plan)
       });
+      writeLocalOwner(userId);
       persist(true);
       render();
       cloudStatus("Shared and up to date");
       scheduleCloudSync();
-    } else {
+    } else if (owner === userId && localHasOwnedRecords(local)) {
+      data = local;
+      writeLocalOwner(userId);
+      persist(true);
       cloudStatus("Saving this browser’s records to your account…");
       await syncCloud();
+      render();
+    } else if (mayClaimEmptyCloud) {
+      // First sign-in on this browser may upload unsigned local CRM.
+      writeLocalOwner(userId);
+      persist(true);
+      cloudStatus("Saving this browser’s records to your account…");
+      await syncCloud();
+      render();
+    } else {
+      data = emptyWorkspace();
+      writeLocalOwner(userId);
+      persist(true);
+      render();
+      cloudStatus("Shared and up to date");
     }
   } catch (error) {
     cloudStatus(error.message || "Shared sync unavailable");
@@ -199,7 +247,14 @@ function setupCloudSync() {
     if (session) {
       cloudStatus("Signed in as " + (session.user.email || "your account"));
       setTimeout(hydrateCloud, 0);
-    } else cloudStatus("Sign in to share records with your AI agents");
+    } else {
+      // Only wipe on a real sign-out. INITIAL_SESSION with no user must keep offline CRM.
+      if (event === "SIGNED_OUT") {
+        clearLocalWorkspace();
+        render();
+      }
+      cloudStatus("Sign in to share records with your AI agents");
+    }
   });
   authClient.auth.getSession().then(({ data }) => {
     cloudSession = data.session;
@@ -209,6 +264,7 @@ function setupCloudSync() {
 function persist(silent) {
   try {
     localStorage.setItem(KEY, JSON.stringify(data));
+    if (cloudSession && cloudSession.user && cloudSession.user.id) writeLocalOwner(cloudSession.user.id);
     scheduleCloudSync();
     return true;
   } catch (e) {
